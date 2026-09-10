@@ -173,7 +173,7 @@ def chunk_text_by_paragraphs(text: str, chunk_size: int = CHUNK_SIZE) -> list[st
     return refined_chunks
 
 
-def process_pdf_file(local_path: str) -> tuple[list[dict[str, str | int]], list[list[float]]]:
+def process_pdf_file(local_path: str, doc_name: str, event_id: str) -> tuple[list[dict[str, str | int]], list[list[float]]]:
     reader = pypdf.PdfReader(local_path)
     chunks = []
     for page_number, page in enumerate(reader.pages, start=1):
@@ -189,7 +189,8 @@ def process_pdf_file(local_path: str) -> tuple[list[dict[str, str | int]], list[
             })
 
     embeddings, estimated_costs = embed_text_chunks(chunks)
-    log_costs(estimated_costs, local_path)
+    total_cost = log_costs(estimated_costs, local_path)
+    write_document_log_to_bigquery(doc_name, total_cost, event_id)
     
     return chunks, embeddings
 
@@ -228,7 +229,11 @@ def insert_into_bigquery(
             )
 
 @app.post("/")
-async def root(object_data: StorageObjectData, ce_type: str = Header(..., alias="ce-type")):
+async def root(
+    object_data: StorageObjectData,
+    ce_type: str = Header(..., alias="ce-type"),
+    ce_id: str = Header(..., alias="ce-id"),
+):
     if ce_type != "google.cloud.storage.object.v1.finalized":
         logger.error("Unsupported event type")
         raise HTTPException(
@@ -239,10 +244,18 @@ async def root(object_data: StorageObjectData, ce_type: str = Header(..., alias=
             },
         )
 
+    if document_event_exists(ce_id):
+        logger.info("Event already processed", extra={"event_id": ce_id})
+        return {"message": "File Already Processed"}
+
+    if document_chunks_exist(object_data.name):
+        logger.info("File already processed", extra={"file_name": object_data.name})
+        return {"message": "File Already Processed"}
+
     local_file_path = None
     try:
         local_file_path = download_file(object_data);
-        chunks, embeddings = process_pdf_file(local_file_path);
+        chunks, embeddings = process_pdf_file(local_file_path, object_data.name, ce_id);
         if not chunks:
             raise HTTPException(
                 status_code=400,
@@ -260,6 +273,44 @@ async def root(object_data: StorageObjectData, ce_type: str = Header(..., alias=
         "message": "File Processed",
     }
 
+
+def document_event_exists(event_id: str) -> bool:
+    table = f"{PROJECT_ID}.{BIGQUERY_DATASET}.documents"
+    query = f"""
+        SELECT 1
+        FROM `{table}`
+        WHERE event_id = @event_id
+        LIMIT 1
+    """
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("event_id", "STRING", event_id)]
+    )
+
+    try:
+        return next(iter(bq_client.query(query, job_config=job_config)), None) is not None
+    except GoogleAPICallError as ex:
+        logger.exception("BigQuery event lookup failed")
+        raise HTTPException(502, "BigQuery event lookup failed.") from ex
+
+
+def document_chunks_exist(doc_id: str) -> bool:
+    table = f"{PROJECT_ID}.{BIGQUERY_DATASET}.{BIGQUERY_TABLE}"
+    query = f"""
+        SELECT 1
+        FROM `{table}`
+        WHERE doc_id = @doc_id
+        LIMIT 1
+    """
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("doc_id", "STRING", doc_id)]
+    )
+
+    try:
+        return next(iter(bq_client.query(query, job_config=job_config)), None) is not None
+    except GoogleAPICallError as ex:
+        logger.exception("BigQuery document chunk lookup failed")
+        raise HTTPException(502, "BigQuery document chunk lookup failed.") from ex
+
 def estimate_embedding_cost(texts: list[str]) -> dict:
     # Avoid a separate API call; four characters is a reasonable rough token estimate.
     total_tokens = sum(max(1, (len(text) + 3) // 4) for text in texts)
@@ -272,7 +323,7 @@ def estimate_embedding_cost(texts: list[str]) -> dict:
         "estimated_cost": f"${estimated_cost:.8f}"
     }
 
-def log_costs(estimated_costs, file) -> None:
+def log_costs(estimated_costs, file) -> float:
     num_requests = len(estimated_costs)
     total_cost = 0.0
     total_tokens = 0
@@ -281,6 +332,32 @@ def log_costs(estimated_costs, file) -> None:
         total_tokens += estimate["total_tokens"]
 
     logger.info(f"Estimation: {total_tokens} tokens across {num_requests} requests for file {file}, ${total_cost:.8f}")
+
+    return total_cost
+
+
+def write_document_log_to_bigquery(name: str, estimated_cost: float, event_id: str) -> None:
+    logger.info("writing cost log...")
+    row = {
+        "name": name,
+        # BigQuery NUMERIC supports at most 9 decimal digits of scale.
+        "estimated_cost": round(estimated_cost, 9),
+        "dry_run": DRY_RUN,
+        "event_id": event_id,
+    }
+
+    table = f"{PROJECT_ID}.{BIGQUERY_DATASET}.documents"
+    errors = bq_client.insert_rows_json(table, [row])
+
+    if errors:
+        logger.error(str(errors))
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": "Failed to insert cost log row into BigQuery",
+                "errors": errors,
+            },
+        )
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
