@@ -175,7 +175,8 @@ def chunk_text_by_paragraphs(text: str, chunk_size: int = CHUNK_SIZE) -> list[st
 
 def process_pdf_file(local_path: str, doc_name: str, event_id: str) -> tuple[list[dict[str, str | int]], list[list[float]]]:
     reader = pypdf.PdfReader(local_path)
-    title = reader.metadata.title if reader.metadata else None
+    metadata = reader.metadata
+    title = metadata.title if metadata else None
     if title is not None:
         title = title.strip() or None
     chunks = []
