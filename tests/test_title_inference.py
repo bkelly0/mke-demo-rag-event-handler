@@ -37,16 +37,15 @@ class TitleInferenceTests(unittest.TestCase):
             patch.object(main.pypdf, "PdfReader", return_value=reader),
             patch.object(main, "embed_text_chunks", return_value=([], [])),
             patch.object(main, "log_costs", return_value=0.0),
-            patch.object(main, "write_document_log_to_bigquery") as write_log,
             patch.object(
                 main.title_client.models,
                 "generate_content",
                 return_value=SimpleNamespace(text=json.dumps({"title": model_title})),
             ) as generate_content,
         ):
-            main.process_pdf_file("unused.pdf", "incoming/Master-V2.pdf", "event")
+            _, _, _, title = main.process_pdf_file("unused.pdf", "incoming/Master-V2.pdf")
 
-        return write_log.call_args.args[3], generate_content
+        return title, generate_content
 
     def test_uses_content_title_when_metadata_is_missing(self):
         title, generate_content = self.process_pdf(

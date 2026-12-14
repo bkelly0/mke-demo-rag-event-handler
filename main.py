@@ -2,6 +2,7 @@ import os
 import logging
 import json
 import re
+import hashlib
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from google.cloud.logging_v2.handlers import StructuredLogHandler
@@ -9,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Header, Request
 from pydantic import BaseModel
 from datetime import datetime
 from google.cloud import storage, bigquery
-from google.api_core.exceptions import Forbidden, GoogleAPICallError, NotFound
+from google.api_core.exceptions import Forbidden, GoogleAPICallError, NotFound, PreconditionFailed
 import vertexai
 from google import genai
 from google.genai import types
@@ -22,6 +23,7 @@ MODEL = "text-embedding-005"
 TITLE_MODEL = "gemini-3.8-flash"
 TITLE_SOURCE_PAGE_COUNT = 3
 TITLE_SOURCE_MAX_CHARS = 12000
+EVENT_LOCK_BUCKET = "bkelly-mke-rag-pdf-locks"
 
 load_dotenv()
 PROJECT_ID = os.getenv("PROJECT_ID")
@@ -73,7 +75,7 @@ logger = build_logger()
 logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
 
 if DRY_RUN:
-    logger.warning("RUNNING IN DRY_RUN MODE. No requests will be sent to the model and data is not persisted.")
+    logger.warning("RUNNING IN DRY_RUN MODE. No model requests or chunk inserts will be made; document logs are still written.")
 
 def embed_text_chunks(chunks: list[dict]) -> list[list[float]]:
     all_embeddings = []
@@ -225,7 +227,7 @@ def infer_title_from_text(text: str) -> str | None:
     return title
 
 
-def process_pdf_file(local_path: str, doc_name: str, event_id: str) -> tuple[list[dict[str, str | int]], list[list[float]]]:
+def process_pdf_file(local_path: str, doc_name: str) -> tuple[list[dict[str, str | int]], list[list[float]], float, str]:
     reader = pypdf.PdfReader(local_path)
     metadata = reader.metadata
     title = metadata.title if metadata else None
@@ -259,9 +261,37 @@ def process_pdf_file(local_path: str, doc_name: str, event_id: str) -> tuple[lis
 
     embeddings, estimated_costs = embed_text_chunks(chunks)
     total_cost = log_costs(estimated_costs, local_path)
-    write_document_log_to_bigquery(doc_name, total_cost, event_id, title)
     
-    return chunks, embeddings
+    return chunks, embeddings, total_cost, title
+
+
+def acquire_event_lock(event_id: str) -> storage.Blob:
+    # A create-only write is atomic across Cloud Run instances; a hash keeps event IDs safe as object names.
+    lock_name = f"events/{hashlib.sha256(event_id.encode('utf-8')).hexdigest()}.lock"
+    lock = storage_client.bucket(EVENT_LOCK_BUCKET).blob(lock_name)
+    try:
+        lock.upload_from_string(event_id, if_generation_match=0)
+    except PreconditionFailed as ex:
+        logger.warning("Event lock %s for event %s is held; retry delivery", lock_name, event_id)
+        raise HTTPException(503, "Event is already being processed or requires lock recovery.") from ex
+    except GoogleAPICallError as ex:
+        logger.exception("Failed to acquire lock %s for event %s; check the lock bucket before retrying",
+                         lock_name, event_id)
+        raise HTTPException(503, "Failed to acquire event lock.") from ex
+    if lock.generation is None:
+        logger.error("Event lock %s for event %s has no generation; manual recovery required",
+                     lock_name, event_id)
+        raise HTTPException(503, "Event lock requires manual recovery.")
+    return lock
+
+
+def release_event_lock(lock: storage.Blob) -> None:
+    try:
+        # Never delete a replacement lock created after this request acquired its own generation.
+        lock.delete(if_generation_match=lock.generation)
+    except GoogleAPICallError as ex:
+        logger.exception("Failed to release event lock %s; manual recovery may be required", lock.name)
+        raise HTTPException(503, "Failed to release event lock.") from ex
 
 
 def insert_into_bigquery(
@@ -313,18 +343,21 @@ async def root(
             },
         )
 
-    if document_event_exists(ce_id):
-        logger.info("Event already processed", extra={"event_id": ce_id})
-        return {"message": "File Already Processed"}
-
-    if document_chunks_exist(object_data.name):
-        logger.info("File already processed", extra={"file_name": object_data.name})
-        return {"message": "File Already Processed"}
-
+    lock = acquire_event_lock(ce_id)
+    release_lock = True
     local_file_path = None
     try:
-        local_file_path = download_file(object_data);
-        chunks, embeddings = process_pdf_file(local_file_path, object_data.name, ce_id);
+        # Check only after acquiring the lock, so concurrent deliveries cannot both pass.
+        if document_event_exists(ce_id):
+            logger.info("Event already processed", extra={"event_id": ce_id})
+            return {"message": "File Already Processed"}
+
+        if document_chunks_exist(object_data.name):
+            logger.info("File already processed", extra={"file_name": object_data.name})
+            return {"message": "File Already Processed"}
+
+        local_file_path = download_file(object_data)
+        chunks, embeddings, total_cost, title = process_pdf_file(local_file_path, object_data.name)
         if not chunks:
             raise HTTPException(
                 status_code=400,
@@ -333,11 +366,26 @@ async def root(
                     "errors": [],
                 },
             )
+        # Keep the lock if a BigQuery write fails or has an uncertain outcome. An operator
+        # must inspect partial writes before removing it; blindly retrying can duplicate data.
+        release_lock = False
         if not DRY_RUN:
             insert_into_bigquery(chunks, embeddings, object_data.name, "pdf")
+        # This row is the completion record, so it must be written after all chunk inserts.
+        write_document_log_to_bigquery(object_data.name, total_cost, ce_id, title)
+        release_lock = True
     finally:
-        if local_file_path and os.path.exists(local_file_path):
-            os.remove(local_file_path)
+        try:
+            if local_file_path and os.path.exists(local_file_path):
+                os.remove(local_file_path)
+        finally:
+            if release_lock:
+                release_event_lock(lock)
+            else:
+                # After confirming the original worker has stopped, reconcile documents and
+                # chunks in BigQuery before an operator removes this lock and retries.
+                logger.error("Event lock %s for event %s retained after an uncertain BigQuery write; manual recovery required",
+                             lock.name, ce_id)
     return {
         "message": "File Processed",
     }
