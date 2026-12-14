@@ -3,6 +3,8 @@ import logging
 import json
 import re
 import hashlib
+import tempfile
+from itertools import islice
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from google.cloud.logging_v2.handlers import StructuredLogHandler
@@ -25,6 +27,8 @@ TITLE_MODEL_LOCATION = "us"
 TITLE_SOURCE_PAGE_COUNT = 3
 TITLE_SOURCE_MAX_CHARS = 12000
 EVENT_LOCK_BUCKET = "bkelly-mke-rag-pdf-locks"
+TITLE_BACKFILL_BUCKET = "bkelly-mke-rag-pdf"
+TITLE_BACKFILL_LOCK = "jobs/title-backfill.lock"
 BIGQUERY_MAX_REQUEST_BYTES = 8 * 1024 * 1024
 BIGQUERY_MAX_BATCH_ROWS = 500
 
@@ -110,22 +114,16 @@ def embed_text_chunks(chunks: list[dict]) -> list[list[float]]:
 
     return all_embeddings, all_estimated_costs
 
-def download_file(object_data: StorageObjectData) -> str:
-    bucket = object_data.bucket
-    file_name = object_data.name
-
+def download_pdf(bucket_name: str, file_name: str, local_path: str) -> None:
     if not file_name or not file_name.endswith(".pdf"):
         raise HTTPException(
             status_code=400,
             detail="Only PDF files are supported.",
         )
 
-    local_path = f"./tmp/{os.path.basename(file_name)}"
     try:
-        os.makedirs("./tmp", exist_ok=True)
-        bucket = storage_client.bucket(object_data.bucket)
+        bucket = storage_client.bucket(bucket_name)
         bucket.blob(file_name).download_to_filename(local_path)
-        return local_path
     except NotFound as ex:
         raise HTTPException(404, "The requested PDF was not found.") from ex
     except Forbidden as ex:
@@ -136,6 +134,17 @@ def download_file(object_data: StorageObjectData) -> str:
     except OSError as ex:
         logger.exception("Local file operation failed")
         raise HTTPException(500, "Unable to save the downloaded PDF.") from ex
+
+
+def download_file(object_data: StorageObjectData) -> str:
+    local_path = f"./tmp/{os.path.basename(object_data.name)}"
+    try:
+        os.makedirs("./tmp", exist_ok=True)
+    except OSError as ex:
+        logger.exception("Local file operation failed")
+        raise HTTPException(500, "Unable to save the downloaded PDF.") from ex
+    download_pdf(object_data.bucket, object_data.name, local_path)
+    return local_path
 
 def chunk_text_by_paragraphs(text: str, chunk_size: int = CHUNK_SIZE) -> list[str]:
     cleaned = re.sub(r"\r\n?", "\n", text).strip()
@@ -231,37 +240,42 @@ def infer_title_from_text(text: str) -> str | None:
     return title
 
 
-def process_pdf_file(local_path: str, doc_name: str) -> tuple[list[dict[str, str | int]], list[list[float]], float, str]:
-    reader = pypdf.PdfReader(local_path)
+def determine_pdf_title(reader: pypdf.PdfReader, doc_name: str) -> str:
     metadata = reader.metadata
     title = metadata.title if metadata else None
     if title is not None:
         title = title.strip() or None
-    chunks = []
-    title_source_parts = []
-    title_source_chars = 0
-    for page_number, page in enumerate(reader.pages, start=1):
-        text = page.extract_text()
 
-        if not text:
-            continue
-
-        if title is None and page_number <= TITLE_SOURCE_PAGE_COUNT and title_source_chars < TITLE_SOURCE_MAX_CHARS:
+    if title is None:
+        title_source_parts = []
+        title_source_chars = 0
+        for page in islice(reader.pages, TITLE_SOURCE_PAGE_COUNT):
+            text = page.extract_text() or ""
             title_excerpt = text[:TITLE_SOURCE_MAX_CHARS - title_source_chars]
             if title_excerpt.strip():
                 title_source_parts.append(title_excerpt)
                 title_source_chars += len(title_excerpt)
+            if title_source_chars >= TITLE_SOURCE_MAX_CHARS:
+                break
+        if title_source_parts:
+            title = infer_title_from_text("\n\n".join(title_source_parts))
 
+    return title or os.path.basename(doc_name)
+
+
+def process_pdf_file(local_path: str, doc_name: str) -> tuple[list[dict[str, str | int]], list[list[float]], float, str]:
+    reader = pypdf.PdfReader(local_path)
+    title = determine_pdf_title(reader, doc_name)
+    chunks = []
+    for page_number, page in enumerate(reader.pages, start=1):
+        text = page.extract_text()
+        if not text:
+            continue
         for chunk_text in chunk_text_by_paragraphs(text, CHUNK_SIZE):
             chunks.append({
                 "page": page_number,
                 "text": chunk_text,
             })
-
-    if title is None and title_source_parts:
-        title = infer_title_from_text("\n\n".join(title_source_parts))
-    if title is None:
-        title = os.path.basename(doc_name)
 
     embeddings, estimated_costs = embed_text_chunks(chunks)
     total_cost = log_costs(estimated_costs, local_path)
@@ -269,24 +283,28 @@ def process_pdf_file(local_path: str, doc_name: str) -> tuple[list[dict[str, str
     return chunks, embeddings, total_cost, title
 
 
-def acquire_event_lock(event_id: str) -> storage.Blob:
-    # A create-only write is atomic across Cloud Run instances; a hash keeps event IDs safe as object names.
-    lock_name = f"events/{hashlib.sha256(event_id.encode('utf-8')).hexdigest()}.lock"
+def acquire_lock(lock_name: str, owner: str) -> storage.Blob:
+    # A create-only write is atomic across Cloud Run instances.
     lock = storage_client.bucket(EVENT_LOCK_BUCKET).blob(lock_name)
     try:
-        lock.upload_from_string(event_id, if_generation_match=0)
+        lock.upload_from_string(owner, if_generation_match=0)
     except PreconditionFailed as ex:
-        logger.warning("Event lock %s for event %s is held; retry delivery", lock_name, event_id)
-        raise HTTPException(503, "Event is already being processed or requires lock recovery.") from ex
+        logger.warning("Lock %s for %s is held; retry later", lock_name, owner)
+        raise HTTPException(503, "Work is already in progress or requires lock recovery.") from ex
     except GoogleAPICallError as ex:
-        logger.exception("Failed to acquire lock %s for event %s; check the lock bucket before retrying",
-                         lock_name, event_id)
-        raise HTTPException(503, "Failed to acquire event lock.") from ex
+        logger.exception("Failed to acquire lock %s for %s; check the lock bucket before retrying",
+                         lock_name, owner)
+        raise HTTPException(503, "Failed to acquire lock.") from ex
     if lock.generation is None:
-        logger.error("Event lock %s for event %s has no generation; manual recovery required",
-                     lock_name, event_id)
-        raise HTTPException(503, "Event lock requires manual recovery.")
+        logger.error("Lock %s for %s has no generation; manual recovery required", lock_name, owner)
+        raise HTTPException(503, "Lock requires manual recovery.")
     return lock
+
+
+def acquire_event_lock(event_id: str) -> storage.Blob:
+    # Hash event IDs to keep them safe as object names.
+    lock_name = f"events/{hashlib.sha256(event_id.encode('utf-8')).hexdigest()}.lock"
+    return acquire_lock(lock_name, event_id)
 
 
 def release_event_lock(lock: storage.Blob) -> None:
@@ -417,6 +435,77 @@ async def root(
     return {
         "message": "File Processed",
     }
+
+
+def missing_title_document_names() -> list[str]:
+    table = f"{PROJECT_ID}.{BIGQUERY_DATASET}.documents"
+    query = f"""
+        SELECT DISTINCT name
+        FROM `{table}`
+        WHERE title IS NULL OR TRIM(title) = ''
+    """
+    try:
+        return [row.name for row in bq_client.query(query).result()]
+    except GoogleAPICallError as ex:
+        logger.exception("BigQuery missing-title lookup failed")
+        raise HTTPException(502, "BigQuery missing-title lookup failed.") from ex
+
+
+def update_missing_document_titles(name: str, title: str) -> int:
+    table = f"{PROJECT_ID}.{BIGQUERY_DATASET}.documents"
+    query = f"""
+        UPDATE `{table}`
+        SET title = @title
+        WHERE name = @name AND (title IS NULL OR TRIM(title) = '')
+    """
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("name", "STRING", name),
+            bigquery.ScalarQueryParameter("title", "STRING", title),
+        ]
+    )
+    try:
+        job = bq_client.query(query, job_config=job_config)
+        job.result()
+    except GoogleAPICallError as ex:
+        logger.exception("BigQuery title update failed for %s", name)
+        raise HTTPException(502, "BigQuery title update failed.") from ex
+
+    if job.num_dml_affected_rows is None:
+        logger.error("BigQuery did not report the title update result for %s", name)
+        raise HTTPException(502, "BigQuery did not report the title update result.")
+    return job.num_dml_affected_rows
+
+
+@app.post("/backfill-titles")
+def backfill_titles() -> dict[str, int | bool]:
+    lock = acquire_lock(TITLE_BACKFILL_LOCK, "title-backfill")
+    try:
+        names = missing_title_document_names()
+        updated_documents = 0
+        updated_rows = 0
+        if not DRY_RUN:
+            for name in names:
+                # Each run gets a private temporary directory, independent of event downloads.
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    local_path = os.path.join(temp_dir, os.path.basename(name))
+                    download_pdf(TITLE_BACKFILL_BUCKET, name, local_path)
+                    title = determine_pdf_title(pypdf.PdfReader(local_path), name)
+
+                affected_rows = update_missing_document_titles(name, title)
+                updated_rows += affected_rows
+                if affected_rows:
+                    updated_documents += 1
+
+        return {
+            "dry_run": DRY_RUN,
+            "matched_documents": len(names),
+            "updated_documents": updated_documents,
+            "updated_rows": updated_rows,
+        }
+    finally:
+        # Updates are conditional and can be retried if the job is interrupted.
+        release_event_lock(lock)
 
 
 def document_event_exists(event_id: str) -> bool:
