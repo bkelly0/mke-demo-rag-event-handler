@@ -175,6 +175,9 @@ def chunk_text_by_paragraphs(text: str, chunk_size: int = CHUNK_SIZE) -> list[st
 
 def process_pdf_file(local_path: str, doc_name: str, event_id: str) -> tuple[list[dict[str, str | int]], list[list[float]]]:
     reader = pypdf.PdfReader(local_path)
+    title = reader.metadata.title if reader.metadata else None
+    if title is not None:
+        title = title.strip() or None
     chunks = []
     for page_number, page in enumerate(reader.pages, start=1):
         text = page.extract_text()
@@ -190,7 +193,7 @@ def process_pdf_file(local_path: str, doc_name: str, event_id: str) -> tuple[lis
 
     embeddings, estimated_costs = embed_text_chunks(chunks)
     total_cost = log_costs(estimated_costs, local_path)
-    write_document_log_to_bigquery(doc_name, total_cost, event_id)
+    write_document_log_to_bigquery(doc_name, total_cost, event_id, title)
     
     return chunks, embeddings
 
@@ -336,10 +339,11 @@ def log_costs(estimated_costs, file) -> float:
     return total_cost
 
 
-def write_document_log_to_bigquery(name: str, estimated_cost: float, event_id: str) -> None:
+def write_document_log_to_bigquery(name: str, estimated_cost: float, event_id: str, title: str | None) -> None:
     logger.info("writing cost log...")
     row = {
         "name": name,
+        "title": title,
         # BigQuery NUMERIC supports at most 9 decimal digits of scale.
         "estimated_cost": round(estimated_cost, 9),
         "dry_run": DRY_RUN,
