@@ -25,6 +25,8 @@ TITLE_MODEL_LOCATION = "us"
 TITLE_SOURCE_PAGE_COUNT = 3
 TITLE_SOURCE_MAX_CHARS = 12000
 EVENT_LOCK_BUCKET = "bkelly-mke-rag-pdf-locks"
+BIGQUERY_MAX_REQUEST_BYTES = 8 * 1024 * 1024
+BIGQUERY_MAX_BATCH_ROWS = 500
 
 load_dotenv()
 PROJECT_ID = os.getenv("PROJECT_ID")
@@ -301,24 +303,48 @@ def insert_into_bigquery(
     embeddings: list[list[float]],
     doc_id: str,
     source_type: str,
-) -> None: 
-        logger.info("inserting data...")
-        rows = []
-        for index, (chunk, vector) in enumerate(zip(chunks, embeddings)):
-            rows.append(
-                {
-                    "chunk_id": doc_id + "_" + str(index),
-                    "doc_id": doc_id,
-                    "source_type": source_type,
-                    "content": str(chunk["text"]),   
-                    "metadata": json.dumps({"page": chunk["page"]}),
-                    "embedding": vector
-                }
-            )
-        
-        table = f"{PROJECT_ID}.{BIGQUERY_DATASET}.{BIGQUERY_TABLE}"
-        errors = bq_client.insert_rows_json(table, rows)
+) -> None:
+    logger.info("inserting data...")
+    if len(chunks) != len(embeddings):
+        logger.error("Chunk and embedding counts do not match for %s", doc_id)
+        raise HTTPException(500, "Chunk and embedding counts do not match.")
 
+    batches = []
+    batch = []
+    # insert_rows_json wraps each row with a 36-character generated insertId.
+    empty_request_size = len(json.dumps({"rows": []}).encode("utf-8"))
+    batch_size = empty_request_size
+    for index, (chunk, vector) in enumerate(zip(chunks, embeddings)):
+        row = {
+            "chunk_id": doc_id + "_" + str(index),
+            "doc_id": doc_id,
+            "source_type": source_type,
+            "content": str(chunk["text"]),
+            "metadata": json.dumps({"page": chunk["page"]}),
+            "embedding": vector,
+        }
+        row_size = len(json.dumps({"json": row, "insertId": "0" * 36}).encode("utf-8"))
+        if empty_request_size + row_size > BIGQUERY_MAX_REQUEST_BYTES:
+            logger.error("Chunk %s of %s is too large for a BigQuery request", index, doc_id)
+            raise HTTPException(500, "A document chunk is too large for a BigQuery request.")
+
+        if batch and (batch_size + 2 + row_size > BIGQUERY_MAX_REQUEST_BYTES
+                      or len(batch) >= BIGQUERY_MAX_BATCH_ROWS):
+            batches.append(batch)
+            batch = []
+            batch_size = empty_request_size
+
+        if batch:
+            batch_size += 2
+        batch.append(row)
+        batch_size += row_size
+
+    if batch:
+        batches.append(batch)
+
+    table = f"{PROJECT_ID}.{BIGQUERY_DATASET}.{BIGQUERY_TABLE}"
+    for batch in batches:
+        errors = bq_client.insert_rows_json(table, batch)
         if errors:
             logger.error(str(errors))
             raise HTTPException(
