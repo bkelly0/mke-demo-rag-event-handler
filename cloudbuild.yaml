@@ -62,4 +62,4 @@ substitutions:
   _LOG_LEVEL: INFO
   _DRY_RUN: "true"
   _CONCURRENCY: "15"
-  _MAX_INSTANCES: "2"
+  _MAX_INSTANCES: "1"
