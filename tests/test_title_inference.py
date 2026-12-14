@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi import HTTPException
+
 os.environ["BIGQUERY_DATASET"] = "test_dataset"
 os.environ["BIGQUERY_TABLE"] = "test_table"
 
@@ -75,3 +77,17 @@ class TitleInferenceTests(unittest.TestCase):
 
         self.assertEqual(title, "Master-V2.pdf")
         generate_content.assert_not_called()
+
+    def test_empty_model_response_is_reported_as_error(self):
+        with (
+            patch.object(main, "DRY_RUN", False),
+            patch.object(
+                main.title_client.models,
+                "generate_content",
+                return_value=SimpleNamespace(text=None),
+            ),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                main.infer_title_from_text("Document text")
+
+        self.assertEqual(error.exception.status_code, 502)

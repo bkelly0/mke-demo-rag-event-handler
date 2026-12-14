@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 COST_PER_1M_TOKENS = 0.10
 MODEL = "text-embedding-005"
 TITLE_MODEL = "gemini-3.8-flash"
+TITLE_MODEL_LOCATION = "us"
 TITLE_SOURCE_PAGE_COUNT = 3
 TITLE_SOURCE_MAX_CHARS = 12000
 EVENT_LOCK_BUCKET = "bkelly-mke-rag-pdf-locks"
@@ -41,7 +42,7 @@ bq_client = bigquery.Client(project=PROJECT_ID)
 
 vertexai.init(project=PROJECT_ID, location=REGION)
 embedding_model = TextEmbeddingModel.from_pretrained(MODEL)
-title_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
+title_client = genai.Client(vertexai=True, project=PROJECT_ID, location=TITLE_MODEL_LOCATION)
 
 #request objects for binary mode where metadata is provided in the headers
 class StorageObjectData(BaseModel):
@@ -195,8 +196,8 @@ def infer_title_from_text(text: str) -> str | None:
             f"\n\n<document_text>\n{text}\n</document_text>"
         ),
         config=types.GenerateContentConfig(
-            temperature=0,
-            max_output_tokens=128,
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+            max_output_tokens=1024,
             response_mime_type="application/json",
             response_schema={
                 "type": "OBJECT",
@@ -207,7 +208,8 @@ def infer_title_from_text(text: str) -> str | None:
     )
 
     if not response.text:
-        return None
+        logger.error("Vertex AI returned an empty title response")
+        raise HTTPException(502, "Vertex AI returned an empty title response.")
 
     try:
         result = json.loads(response.text)
